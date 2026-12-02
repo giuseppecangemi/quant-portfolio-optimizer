@@ -101,7 +101,7 @@ def run_rolling_robustness(
         etf_inputs = load_etf_data(selected_benchmarks, first_anchor, last_boundary - pd.Timedelta(days=1), currency)
     etf_quotes, etf_fx, etf_errors = etf_inputs
     matched_metrics = {}
-    portfolio_nav, benchmark_nav = {}, {}
+    portfolio_nav, benchmark_nav, window_dates = {}, {}, {}
     coverage_reports, etf_diagnostics, endpoints, evaluated_bounds = [], [], [], []
     benchmark_coverage = {name: (series.index[0].date().isoformat(), series.index[-1].date().isoformat())
                 for name, series in etf_quotes.items() if not series.empty}
@@ -168,6 +168,10 @@ def run_rolling_robustness(
             risk_free_rate=risk_free_rate, max_weight=max_weight, top_n=top_n, capital=capital,
         )
         evaluated_bounds.append((str(prepared.oos_start.date()), str(prepared.oos_end.date())))
+        window_dates[str(anchor.date())] = {
+            "Training Start": str(before[0].date()), "Training End": str(before[-1].date()),
+            "Test Start": str(prepared.oos_start.date()), "Test End": str(prepared.oos_end.date()),
+        }
         benchmark_return = np.nan
         etf_runs, window_coverage = {}, {}
         for benchmark_name in selected_benchmarks:
@@ -210,6 +214,8 @@ def run_rolling_robustness(
                 "OOS Start": anchor.date().isoformat(),
                 "OOS End": (horizon_end - pd.Timedelta(days=1)).date().isoformat(),
                 "Model": benchmark_name,
+                "CAGR": benchmark_metrics["CAGR"],
+                "Net CAGR": benchmark_metrics["CAGR"],
                 "Total Return": benchmark_total_return,
                 "Sharpe Ratio": float(benchmark_metrics["Sharpe Ratio"]),
                 "Max Drawdown": float(benchmark_metrics["Max Drawdown"]),
@@ -235,7 +241,6 @@ def run_rolling_robustness(
                     "Coverage Status": run["status"],
                     "Execution Start": reference_curve.index[0].date().isoformat(),
                     "Execution End": reference_curve.index[-1].date().isoformat(),
-                    "CAGR": benchmark_metrics["CAGR"],
                     "Volatility": benchmark_metrics["Volatility"],
                 })
 
@@ -306,6 +311,8 @@ def run_rolling_robustness(
                     "OOS Start": anchor.date().isoformat(),
                     "OOS End": (horizon_end - pd.Timedelta(days=1)).date().isoformat(),
                     "Model": label,
+                    "CAGR": metrics["CAGR"],
+                    "Net CAGR": net_metrics["CAGR"],
                     "Total Return": float(metrics["Total Return"]),
                     "Sharpe Ratio": float(metrics["Sharpe Ratio"]),
                     "Max Drawdown": float(metrics["Max Drawdown"]),
@@ -382,6 +389,7 @@ def run_rolling_robustness(
         "market": market,
         "benchmark": benchmark_ticker,
         "currency": currency,
+        "initial_capital": capital,
         "selected_benchmarks": list(selected_benchmarks),
         "benchmark_coverage": benchmark_coverage,
         "benchmark_comparisons": matched_metrics,
@@ -390,6 +398,7 @@ def run_rolling_robustness(
         "provider_end": str((last_boundary - pd.Timedelta(days=1)).date()),
         "oos_start": min((start for start, _ in evaluated_bounds), default=None),
         "oos_end": max((end for _, end in evaluated_bounds), default=None),
+        "window_dates": window_dates,
         "coverage_reports": coverage_reports, "benchmark_diagnostics": etf_diagnostics,
         "benchmark_endpoints": endpoints,
     }

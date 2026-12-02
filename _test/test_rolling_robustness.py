@@ -61,6 +61,26 @@ def test_rolling_robustness():
             assert np.isclose(row["Net Total Return"], direct["Portfolio Value"].iloc[-1] / 10000 - 1)
             assert np.isclose(row["Total Return"], direct["Gross Portfolio Value"].iloc[-1] / 10000 - 1)
             assert row["Rebalances"] == len(weights) - 1
+            from src.backtest import calculate_backtest_metrics
+            from src.robustness_charts import return_baseline, window_nav, window_paths
+
+            start, end = row["OOS Start"], row["OOS End"]
+            window_dates = info["window_dates"][start]
+            assert window_dates["Training End"] < window_dates["Test Start"]
+            assert window_dates["Test End"] == row["Execution End"]
+            for basis, prefix in (("Net", "Net "), ("Gross", "")):
+                frames = window_nav(info, start, end, basis, result["Model"])
+                growth, drawdown = window_paths(frames)
+                pd.testing.assert_index_equal(growth.index, direct.index)
+                for saved in result.to_dict("records"):
+                    model = saved["Model"]
+                    frame = frames[model]
+                    pd.testing.assert_series_equal(growth[model], frame["Portfolio Value"], check_names=False)
+                    opening = return_baseline(frame, growth.index[0])
+                    assert np.isclose(growth[model].iloc[-1] / opening - 1, saved[prefix + "Total Return"])
+                    assert np.isclose(drawdown[model].min(), saved[prefix + "Max Drawdown"])
+                    assert np.isfinite(saved[prefix + "CAGR"])
+            assert np.isclose(row["Net CAGR"], calculate_backtest_metrics(direct, .02)["CAGR"])
         assert us3.call_count == us5.call_count == eu3.call_count == eu5.call_count == 1
         assert sum(call.args[0] == ["EURUSD=X"] for call in fetch.call_args_list) == 1
 
@@ -104,3 +124,49 @@ def test_oos_boundary_uses_last_scheduled_session():
     incomplete, reasons, _ = evaluate(prices.drop(last))
     assert incomplete.empty
     assert reasons.iloc[0]["Reason"] == "Missing asset prices on final scheduled OOS session 2025-12-30"
+
+
+def test_window_paths_use_only_shared_oos_marks_and_reconcile_entry_cost():
+    from src.benchmarks import matched_portfolio_metrics
+    from src.robustness_charts import (
+        has_overlapping_windows, return_baseline, saved_initial_capital, window_nav, window_paths,
+    )
+
+    dates = pd.bdate_range("2025-01-01", periods=6)
+    window = "2025-01-02"
+    portfolio = pd.DataFrame({
+        "Portfolio Value": [50000, 9980, 9600, 10300, 10600, 50000],
+        "Gross Portfolio Value": [50000, 10000, 9800, 10500, 10800, 50000],
+    }, index=dates)
+    portfolio.attrs["initial_capital"] = 10000
+    benchmark = pd.Series([10000, 10100, 10200, 10300], index=dates[1:-1])
+    info = {"portfolio_nav": {window: {"Equal Weight": portfolio.iloc[1:]}},
+            "benchmark_nav": {window: {"Benchmark": benchmark}}}
+
+    assert saved_initial_capital(info) == 10000
+    for basis, entry in (("Net", 9980), ("Gross", 10000)):
+        frames = window_nav(info, window, "2025-01-07", basis, ["Equal Weight", "Benchmark", "Missing"])
+        assert set(frames) == {"Equal Weight", "Benchmark"}
+        growth, drawdown = window_paths(frames)
+        pd.testing.assert_index_equal(growth.index, dates[1:-1])
+        pd.testing.assert_index_equal(drawdown.index, growth.index)
+        assert growth["Equal Weight"].iloc[0] == entry
+        assert growth["Benchmark"].iloc[0] == 10000
+        for model, frame in frames.items():
+            metrics = matched_portfolio_metrics(frame, frame.index, 0.02)
+            opening = return_baseline(frame, growth.index[0])
+            assert opening == 10000
+            assert np.isclose(growth[model].iloc[-1] / opening - 1, metrics["Total Return"])
+            assert np.isclose(drawdown[model].min(), metrics["Max Drawdown"])
+
+        frames["Benchmark"] = frames["Benchmark"].iloc[1:]
+        growth, drawdown = window_paths(frames)
+        assert growth.index[0] == dates[2]
+        assert drawdown["Equal Weight"].iloc[0] == 0
+        opening = return_baseline(frames["Equal Weight"], growth.index[0])
+        assert opening == growth["Equal Weight"].iloc[0]
+        assert np.isclose(growth["Equal Weight"].iloc[-1] / opening - 1,
+                          matched_portfolio_metrics(frames["Equal Weight"], growth.index, 0.02)["Total Return"])
+
+    assert has_overlapping_windows([(window, "2025-01-07"), ("2025-01-07", "2025-02-01")])
+    assert not has_overlapping_windows([(window, "2025-01-07"), ("2025-01-08", "2025-02-01")])

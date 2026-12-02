@@ -68,6 +68,7 @@ from src.monte_carlo import extract_equity as mc_extract_equity, aligned_returns
 from src.transaction_costs import PRESETS as TRANSACTION_COST_PRESETS
 
 from src.backtest import (
+    calculate_drawdown,
     backtest_portfolio,
     calculate_backtest_metrics,
 )
@@ -519,14 +520,15 @@ def _saved_table(df, percentage_columns=None, money_columns=None):
         st.dataframe(df, use_container_width=True)
 
 
-def select_eur_rf_methodology(market, key):
+def select_eur_rf_methodology(market, key, *, default=ESTR_ONLY):
     if market != "Borsa Italiana":
         return ESTR_ONLY
     labels = {
         ESTR_ONLY: "€STR only — Legacy baseline",
         EONIA_ESTR: "EONIA → €STR — Extended historical coverage",
     }
-    return st.selectbox("EUR Risk-Free Methodology", list(labels), format_func=labels.__getitem__, key=key)
+    return st.selectbox("EUR Risk-Free Methodology", list(labels), index=list(labels).index(default),
+                        format_func=labels.__getitem__, key=key)
 
 
 def add_factor_attributions(result, market, ff3_factors, ff5_factors, eurusd):
@@ -1907,16 +1909,6 @@ def render_backtesting_comparison(standard_results, fixed_result, key_prefix="li
             if model != "capm":
                 st.caption("Factor coverage depends on available Fama–French observations. "
                            "Unattributed days retain their realized P&L.")
-
-
-def calculate_drawdown(backtest_data):
-
-    values = backtest_data["Portfolio Value"]
-    if values.empty:
-        return values.copy()
-    running_max = values.cummax().clip(lower=backtest_data.attrs.get("initial_capital", values.iloc[0]))
-
-    return (values / running_max) - 1
 
 
 def build_benchmark_backtest(
@@ -7136,7 +7128,7 @@ with robustness_tab:
                                     format_func=lambda x: {21: "Monthly", 63: "Quarterly", 126: "Semiannual", 252: "Annual"}[x], key="rb_rebalance")
         rb_models_selected = st.multiselect(
             "Portfolio models", list(ROBUSTNESS_STRATEGIES),
-            default=["CAPM", "FF3", "FF5", "FF3 Factor Cov", "FF5 Factor Cov", "Equal Weight"],
+            default=list(ROBUSTNESS_STRATEGIES),
             key="rb_models",
         )
         rb_cost_preset = st.selectbox("Cost scenario", ["None", *PRESETS],
@@ -7144,7 +7136,7 @@ with robustness_tab:
         from src.benchmark_ui import benchmark_details, select_benchmarks
         from src.benchmarks import benchmark_label
 
-        rb_eur_rf_mode = select_eur_rf_methodology(market, "rb_eur_rf_methodology")
+        rb_eur_rf_mode = select_eur_rf_methodology(market, "rb_eur_rf_methodology", default=EONIA_ESTR)
         rb_benchmarks = select_benchmarks(market, "rb_benchmarks")
         rb_assumption = PRESETS.get(rb_cost_preset)
         st.caption(
@@ -7249,19 +7241,34 @@ with robustness_tab:
                 "Available From": coverage[0], "Available Through": coverage[1], "Available Windows": count,
             })
         st.dataframe(pd.DataFrame(coverage_rows), hide_index=True, width="stretch")
+        if not rb_results.empty:
+            basis = st.segmented_control("Return basis for comparisons and charts", ["Net", "Gross"], default="Net",
+                                         required=True, key="rb_return_basis")
         style_backtest_analysis_tabs()
         with st.container(key="backtest_analysis_tabs_robustness"):
-            overview_tab, cost_tab, windows_tab, diagnostics_tab = st.tabs(
-                ["OOS Comparison", "Transaction Costs", "Completed Windows", "Diagnostics"],
+            overview_tab, charts_tab, cost_tab, windows_tab, diagnostics_tab = st.tabs(
+                ["OOS Comparison", "OOS Charts", "Transaction Costs", "Completed Windows", "Diagnostics"],
                 key="rb_results_view", on_change="rerun",
             )
+        from src.robustness_charts import color_model_table, render_oos_charts, robustness_colors
+
+        rb_colors = robustness_colors([*rb_portfolios, *rb_benchmark_names])
+        if charts_tab.open:
+            with charts_tab:
+                if rb_results.empty:
+                    st.info("No completed windows are available. See Diagnostics.")
+                else:
+                    rb_names = {model: model for model in rb_portfolios}
+                    rb_names.update({name: benchmark_label(name, rb_market) for name in rb_benchmark_names})
+                    chart_benchmark = st.selectbox("Chart benchmark", rb_benchmark_names,
+                                                   format_func=rb_names.__getitem__, key="rb_chart_benchmark")
+                    render_oos_charts(rb_results, rb_info, rb_portfolios, chart_benchmark, basis, rb_names, rb_colors)
+
         if overview_tab.open:
             with overview_tab:
                 if not rb_results.empty:
                     from src.robustness_comparison import absolute_rows, matched_sample, performance_summary, relative_summary
 
-                    basis = st.segmented_control("Return basis", ["Net", "Gross"], default="Net",
-                                                 required=True, key="rb_return_basis")
                     formats = {field: "{:.2%}" for field in (
                         "Mean Return", "Median Return", "Positive Rate", "Mean Drawdown", "Worst Drawdown",
                     )}
@@ -7269,7 +7276,8 @@ with robustness_tab:
                     st.subheader("Absolute OOS Performance")
                     completed = absolute_rows(rb_results, rb_portfolios, basis)
                     st.caption("Each model uses all its completed OOS windows and its original portfolio NAV.")
-                    st.dataframe(performance_summary(completed).style.format(formats, na_rep="—"), width="stretch")
+                    st.dataframe(color_model_table(performance_summary(completed).reset_index(), rb_colors)
+                                 .format(formats, na_rep="—"), width="stretch", hide_index=True)
 
                     st.subheader("Benchmark-Matched Comparison")
                     mode = st.radio("Comparison sample", ["Pairwise", "Common Sample"], horizontal=True,
@@ -7281,6 +7289,7 @@ with robustness_tab:
                     )
                     references = [reference] if mode == "Pairwise" else rb_benchmark_names
                     observed_only = st.checkbox("Observed benchmark prices only", key="rb_observed_benchmark")
+
                     rb_models = [*rb_portfolios, *references]
                     rb_common, relative, excluded, sessions = (pd.DataFrame() for _ in range(4))
                     if "portfolio_nav" in rb_info:
@@ -7309,8 +7318,10 @@ with robustness_tab:
                         with st.expander(f"Excluded windows ({len(excluded)})"):
                             st.dataframe(excluded, hide_index=True, width="stretch")
                     if not rb_common.empty:
-                        st.dataframe(performance_summary(rb_common).rename(index=names).style.format(formats, na_rep="—"),
-                                     width="stretch")
+                        st.dataframe(color_model_table(performance_summary(rb_common).rename(index=names).reset_index(),
+                                                          {names.get(m, m): rb_colors[m] for m in rb_models})
+                                     .format(formats, na_rep="—"),
+                                     width="stretch", hide_index=True)
                         imputed = sessions["Interpolated Benchmarks"].ne("")
                         if imputed.any():
                             st.caption(f"{int(imputed.sum())} matched session marks include interpolated ETF quotes.")
@@ -7322,12 +7333,12 @@ with robustness_tab:
                             st.download_button("Download exact matched sessions (CSV)", sessions.to_csv(index=False),
                                                "robustness_matched_sessions.csv", mime="text/csv")
                         relative["Benchmark"] = relative["Benchmark"].replace(names)
-                        st.dataframe(relative_summary(relative).style.format({
+                        st.dataframe(color_model_table(relative_summary(relative).reset_index(), rb_colors).format({
                             "Benchmark Win Rate": "{:.2%}", "Mean Excess Return": "{:+.2%}",
                             "Mean Matched minus Original": "{:+.2%}",
                         }), width="stretch")
                         with st.expander("Per-window original and matched returns"):
-                            st.dataframe(relative.style.format({
+                            st.dataframe(color_model_table(relative, rb_colors).format({
                                 **dict.fromkeys(["Original Return", "Matched Return", "Matched minus Original",
                                                  "Benchmark Return", "Excess Return", "Tracking Error"], "{:.2%}"),
                                 "Information Ratio": "{:.2f}",
@@ -7354,7 +7365,7 @@ with robustness_tab:
                             Worst_Drawdown=("Max Drawdown", "min"),
                         ).reindex(rb_models)
                         st.dataframe(
-                            rb_risk_summary.style.format({
+                            color_model_table(rb_risk_summary.rename_axis("Model").reset_index(), rb_colors).format({
                                 "Mean_Return": "{:+.2%}",
                                 "Mean_Sharpe": "{:.2f}",
                                 "Median_Sharpe": "{:.2f}",
@@ -7371,7 +7382,7 @@ with robustness_tab:
                                 rb_common.pivot_table(
                                     index="OOS Start", columns="Model", values="Sharpe Ratio"
                                 ).reindex(columns=rb_models),
-                                y_label="Sharpe Ratio",
+                                y_label="Sharpe Ratio", color=[rb_colors[m] for m in rb_models],
                             )
                         with rb_risk_col2:
                             st.markdown("**OOS Maximum Drawdown**")
@@ -7379,7 +7390,7 @@ with robustness_tab:
                                 rb_common.pivot_table(
                                     index="OOS Start", columns="Model", values="Max Drawdown"
                                 ).reindex(columns=rb_models) * 100,
-                                y_label="Maximum Drawdown (%)",
+                                y_label="Maximum Drawdown (%)", color=[rb_colors[m] for m in rb_models],
                             )
 
                         st.subheader("Paired comparison vs Equal Weight")
@@ -7416,7 +7427,7 @@ with robustness_tab:
                                 rb_pair_df[rb_col] = rb_pair_df.apply(
                                     lambda r: f"{int(r[rb_col])}/{int(r['Compared windows'])}", axis=1
                                 )
-                            st.dataframe(rb_pair_df.style.format({
+                            st.dataframe(color_model_table(rb_pair_df.reset_index(), rb_colors).format({
                                 "Mean return difference (pp)": "{:+.2f}",
                                 "Mean Sharpe difference": "{:+.2f}",
                                 "Mean drawdown difference (pp)": "{:+.2f}",
@@ -7438,7 +7449,7 @@ with robustness_tab:
                         rb_stress = rb_stress[["OOS Start", "Model", "Total Return", "Sharpe Ratio", "Max Drawdown"]]
                         rb_stress["Model"] = pd.Categorical(rb_stress["Model"], categories=rb_models, ordered=True)
                         rb_stress = rb_stress.sort_values(["OOS Start", "Model"])
-                        st.dataframe(rb_stress.style.format({
+                        st.dataframe(color_model_table(rb_stress, rb_colors).format({
                             "Total Return": "{:+.2%}",
                             "Sharpe Ratio": "{:.2f}",
                             "Max Drawdown": "{:.2%}",
@@ -7454,12 +7465,13 @@ with robustness_tab:
                         chart_data = rb_common.pivot_table(
                             index="OOS Start", columns="Model", values="Total Return"
                         ).reindex(columns=rb_models)
-                        st.line_chart(chart_data * 100, y_label="Total Return (%)")
+                        st.line_chart(chart_data * 100, y_label="Total Return (%)", color=[rb_colors[m] for m in rb_models])
                         st.subheader("Excess return vs benchmark — common windows")
                         excess_chart = rb_common[rb_common["Model"].isin(rb_portfolios)].pivot_table(
                             index="OOS Start", columns="Model", values="Excess OOS Return"
                         ).reindex(columns=rb_portfolios)
-                        st.bar_chart(excess_chart * 100, y_label="Excess Return (percentage points)")
+                        st.bar_chart(excess_chart * 100, y_label="Excess Return (percentage points)",
+                                     color=[rb_colors[m] for m in rb_portfolios])
                     else:
                         st.warning("No windows contain all selected portfolios and the benchmark. Review skipped-window diagnostics.")
                 else:
@@ -7507,7 +7519,7 @@ with robustness_tab:
             with windows_tab:
                 if not rb_results.empty:
                     st.subheader("All completed windows (unfiltered)")
-                    st.dataframe(rb_results, use_container_width=True, hide_index=True)
+                    st.dataframe(color_model_table(rb_results, rb_colors), width="stretch", hide_index=True)
                     st.download_button("Download robustness results (CSV)", rb_results.to_csv(index=False).encode("utf-8"),
                                        file_name="rolling_robustness_results.csv", mime="text/csv", key="rb_export")
                 else:

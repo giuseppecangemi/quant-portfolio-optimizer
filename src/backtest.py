@@ -636,6 +636,17 @@ def backtest_portfolio(
         if transaction_log is not None:
             transaction_log.extend(cost_rows)
     return backtest, weights_history
+def calculate_drawdown(backtest_data):
+    """Compute peak-to-trough loss, including any loss on the entry session."""
+    values = backtest_data["Portfolio Value"]
+    if values.empty:
+        return values.copy()
+    initial_capital = float(backtest_data.attrs.get("initial_capital", values.iloc[0]))
+    running_max = values.cummax().clip(lower=initial_capital)
+
+    return (values / running_max) - 1
+
+
 def calculate_backtest_metrics(
     backtest: pd.DataFrame,
     risk_free_rate: float = 0.0
@@ -727,16 +738,7 @@ def calculate_backtest_metrics(
     # -------------------------------------------------
     # MAX DRAWDOWN
     # -------------------------------------------------
-    running_max = (
-        portfolio_value.cummax().clip(lower=initial_value)
-    )
-    drawdown = (
-        portfolio_value
-        / running_max
-    ) - 1
-    max_drawdown = float(
-        drawdown.min()
-    )
+    max_drawdown = float(calculate_drawdown(backtest).min())
     # -------------------------------------------------
     # RISULTATI
     # -------------------------------------------------
