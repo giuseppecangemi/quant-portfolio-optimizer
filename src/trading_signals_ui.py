@@ -843,7 +843,24 @@ def risk_view(store, identifier, nav, returns, initial, ccy, *, show_volatility=
         st.plotly_chart(distribution)
     st.caption("GARCH(1,1) forecasts next-session conditional variance; VaR and ES use loss-positive convention. ES is the expected loss conditional on crossing the model quantile.")
     archived = [v for _,_,v in store.read("forecast",identifier) if v["confidence"]==confidence]
-    hits_fig = go.Figure(go.Scatter(x=returns.index,y=returns,name="Observed return"))
+    observed_returns = returns.dropna()
+    zero_returns = observed_returns.eq(0)
+    hits_fig = go.Figure(go.Bar(
+        x=observed_returns.index, y=observed_returns,
+        name="Observed return", orientation="v", base=0,
+        marker_color=np.select([observed_returns.gt(0), observed_returns.lt(0)],
+                               ["#26A69A", "#EF5350"], default="#9E9E9E"),
+        # A zero-height bar is visible through its outline.
+        marker_line=dict(color="#9E9E9E", width=np.where(zero_returns, 2, 0)),
+        hovertemplate=dated_hover("Daily Return", "%{y:+.2%}"),
+    ))
+    if zero_returns.any():
+        # Plotly's bar hit area for a zero-height bar can be empty.
+        hits_fig.add_scatter(
+            x=observed_returns.index[zero_returns], y=observed_returns[zero_returns],
+            mode="markers", marker=dict(color="#9E9E9E", opacity=0, size=12),
+            showlegend=False, hovertemplate=dated_hover("Daily Return", "%{y:+.2%}"),
+        )
     for dist in fits:
         records = sorted((v for v in archived if v["model"]==dist),key=lambda v:v["valid"])
         matched = []
@@ -861,12 +878,14 @@ def risk_view(store, identifier, nav, returns, initial, ccy, *, show_volatility=
         st.caption(f"{dist}: {sum(h)}/{len(h)} violations" + (f" ({np.mean(h):.1%})" if h else "") +
                    (f" · Kupiec p={p[0]:.3f} · Christoffersen p={p[1]:.3f}" if p else " · Insufficient observations or gaps for joint diagnostics") +
                    (f" · Mean realized tail loss minus ES: {np.mean(es_gap):.2%} (descriptive)" if len(es_gap)>=5 else " · Insufficient observations for ES diagnostics"))
-    label_chart(hits_fig, "Daily Portfolio Returns",
-                "Daily percentage returns of the activated portfolio.", "Daily Return (%)")
-    hits_fig.update_traces(hovertemplate=dated_hover("%{fullData.name}", "%{y:.2%}"))
+    label_chart(hits_fig, "Daily Portfolio Returns (P&L %)",
+                "Daily percentage gains and losses of the activated portfolio.", "Daily Return (%)")
+    hits_fig.update_traces(hovertemplate=dated_hover("%{fullData.name}", "%{y:.2%}"),
+                           selector=lambda trace: trace.type == "scatter" and trace.showlegend is not False)
     hits_fig.update_yaxes(tickformat=".1%")
-    hits_fig.add_hline(y=0, line_color="#ffd54f", line_dash="dash", line_width=1.5)
-    st.plotly_chart(hits_fig)
+    hits_fig.add_hline(y=0, line_color="#ffd54f", line_dash="dash", line_width=1.5,
+                       layer="below")
+    st.plotly_chart(hits_fig, width="stretch")
 
 
 TRADING_SIGNALS_STYLE = """
